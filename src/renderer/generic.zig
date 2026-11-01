@@ -3867,8 +3867,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
     };
 }
 
-/// Fill `out` with each cell's kind and natural advance, for proportional
-/// layout (see `font-proportional-layout`). Shapes without cursor or
+/// Fill `out` with each cell's kind and natural advance (for emoji, the
+/// width they're drawn in), for proportional layout (see
+/// `font-proportional-layout`). Shapes without cursor or
 /// selection breaks so widths don't change as those move. `codepoints` is
 /// scratch space.
 fn measureRow(
@@ -3881,7 +3882,8 @@ fn measureRow(
     out: []proportional.Cell,
     cell_width: f32,
 ) !void {
-    for (cells.items(.raw)[0..out.len], out) |raw, *o| o.* = .{
+    const raw_cells = cells.items(.raw);
+    for (raw_cells[0..out.len], out) |raw, *o| o.* = .{
         .kind = switch (raw.wide) {
             .spacer_tail => .text,
             .spacer_head => .empty,
@@ -3907,13 +3909,31 @@ fn measureRow(
             break :shaped new_cells;
         };
 
+        // Sprite glyphs (box drawing and such) have no face.
+        grid.lock.lockSharedUncancelable(global.io());
+        defer grid.lock.unlockShared(global.io());
+        const face = if (run.font_index.special() == null)
+            try grid.resolver.collection.getFace(run.font_index)
+        else
+            null;
+
         for (shaped) |shaper_cell| {
             const x = run.offset + shaper_cell.x;
             if (x >= out.len) continue;
 
-            // Sprite glyphs (box drawing and such) aren't shaped
-            // and are drawn to fill their cell, so keep its width.
-            out[x].advance += if (run.font_index.special() != null)
+            // Emoji are drawn scaled to fit the cells the renderer gives
+            // them (see `SharedGrid.renderGlyph`), not at their advance:
+            // one cell for a text-width symbol with VS16 without mode
+            // 2027, the first two of a ZWJ sequence split across cells.
+            if (face) |f| if (f.isColorGlyph(shaper_cell.glyph_index)) {
+                const cells_drawn = cellpkg.constraintWidth(raw_cells, x, raw_cells.len);
+                out[x].advance = cell_width * @as(f32, @floatFromInt(cells_drawn));
+                continue;
+            };
+
+            // Sprite glyphs aren't shaped and are drawn to fill their
+            // cell, so keep its width.
+            out[x].advance += if (face == null)
                 cell_width
             else
                 shaper_cell.x_advance;
@@ -3923,7 +3943,7 @@ fn measureRow(
     // Bars and rules drawn with repeated symbols keep their cells.
     try codepoints.resize(alloc, out.len);
     for (
-        cells.items(.raw)[0..out.len],
+        raw_cells[0..out.len],
         codepoints.items,
     ) |raw, *cp| cp.* = raw.codepoint();
     proportional.widenGraphicRuns(codepoints.items, out, cell_width);
@@ -3952,6 +3972,8 @@ const MeasureTest = struct {
         // after that may fail.
         var c = font.Collection.init();
         c.load_options = .{ .library = lib };
+        // Cells sized by "0", as with `font-proportional-layout`.
+        c.proportional = true;
         errdefer c.deinit(alloc);
         const add_opts: font.Collection.AddOptions = .{
             .style = .regular,
@@ -4076,88 +4098,111 @@ const ClusterTable = struct {
     }
 };
 
-/// `cluster` takes `widths[0]` cells with mode 2027 on and `widths[1]` with
-/// it off, and is shaped into one glyph as wide as `reference`, a single
-/// codepoint drawn from the same font. Proportional layout must then treat
-/// it as that one glyph, whatever cells hold it: its whole width on its
-/// first cell and none on the rest, so the text after it closes up, and a
-/// column the program padded after it lines up where it would after
-/// `reference`.
-fn expectClusterLikeReference(
+/// How wide a grapheme cluster measures.
+const ClusterWidth = union(enum) {
+    /// An emoji, drawn scaled to fit this many cells (its first cell's,
+    /// see `SharedGrid.renderGlyph`) rather than at its advance.
+    cells: usize,
+    /// As wide as this text at its natural advance.
+    like: []const u8,
+};
+
+/// With mode 2027 on (`modes[0]`) and off (`modes[1]`), the terminal
+/// gives `cluster` `cells` cells and it's shaped into one glyph `width`
+/// wide. Proportional layout must treat it as that one glyph, whatever
+/// cells hold it: its whole width on its first cell and none on the rest,
+/// so the text after it closes up, and a column the program padded after
+/// it lines up one cell after the widest entry.
+fn expectCluster(
     cluster: []const u8,
-    reference: []const u8,
-    widths: [2]usize,
+    modes: [2]struct { cells: usize, width: ClusterWidth },
 ) !void {
     const testing = std.testing;
     var m = try MeasureTest.init(testing.allocator);
     defer m.deinit();
 
-    for ([_]bool{ true, false }, widths) |grapheme_cluster, width| {
+    for ([_]bool{ true, false }, modes) |grapheme_cluster, mode| {
         errdefer std.log.err("mode 2027 {s}", .{if (grapheme_cluster) "on" else "off"});
         const got = try ClusterTable.init(&m, cluster, grapheme_cluster);
-        const want = try ClusterTable.init(&m, reference, grapheme_cluster);
-        try testing.expectEqual(width, got.width);
+        try testing.expectEqual(mode.cells, got.width);
+        const width: f32 = switch (mode.width) {
+            .cells => |n| @as(f32, @floatFromInt(n)) * m.cellWidth(),
+            .like => |text| (try ClusterTable.init(&m, text, grapheme_cluster)).cells[0][0].advance,
+        };
 
         // Measured: the whole cluster's width on its first cell, 0 on the
-        // others, and the text after it unchanged.
+        // others, and the text after it as wide as anywhere else (row 1
+        // starts with the same letter).
         const row = got.cells[0];
-        try testing.expect(row[0].advance > 0);
-        try testing.expectEqual(want.cells[0][0].advance, row[0].advance);
-        for (row[1..width]) |cell| {
+        try testing.expect(width > 0);
+        try testing.expectEqual(width, row[0].advance);
+        for (row[1..mode.cells]) |cell| {
             try testing.expectEqual(proportional.Kind.text, cell.kind);
             try testing.expectEqual(@as(f32, 0), cell.advance);
         }
-        for (row[width..][0..ClusterTable.after.len], want.cells[0][want.width..][0..ClusterTable.after.len]) |a, b| {
-            try testing.expectEqual(b, a);
+        for (row[mode.cells..][0..ClusterTable.after.len]) |cell| {
+            try testing.expectEqual(got.cells[1][0], cell);
         }
 
         // Laid out: positions never go backwards, the cluster's cells after
-        // the first are empty, and the second column lines up.
+        // the first are empty, and the second column lines up one cell
+        // after the widest entry, the cluster and `after`.
         for (0..ClusterTable.rows) |y| {
             for (0..ClusterTable.cols) |col| try testing.expect(got.x(y, col) <= got.x(y, col + 1));
         }
-        try testing.expectEqual(got.x(0, 0) + row[0].advance, got.x(0, 1));
-        for (1..width + 1) |col| try testing.expectEqual(got.x(0, 1), got.x(0, col));
+        try testing.expectEqual(got.x(0, 0) + width, got.x(0, 1));
+        for (1..mode.cells + 1) |col| try testing.expectEqual(got.x(0, 1), got.x(0, col));
         for (1..ClusterTable.rows) |y| {
             try testing.expectEqual(got.x(0, ClusterTable.col2), got.x(y, ClusterTable.col2));
         }
-        try testing.expectEqual(want.x(0, ClusterTable.col2), got.x(0, ClusterTable.col2));
+        try testing.expectEqual(
+            got.x(0, mode.cells + ClusterTable.after.len) + m.cellWidth(),
+            got.x(0, ClusterTable.col2),
+        );
     }
 }
 
 test "proportional: a ZWJ sequence is one glyph however many cells hold it" {
     // Family: man, woman, girl. With mode 2027 it's one wide cell; without
-    // it each emoji takes two cells and the joiners ride along.
-    try expectClusterLikeReference(
-        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
-        "\u{1F44D}",
-        .{ 2, 6 },
-    );
+    // it each emoji takes two cells and the joiners ride along. Either way
+    // it's drawn in its first two cells.
+    try expectCluster("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", .{
+        .{ .cells = 2, .width = .{ .cells = 2 } },
+        .{ .cells = 6, .width = .{ .cells = 2 } },
+    });
 }
 
-test "proportional: an emoji presentation selector (VS16) is one glyph" {
+test "proportional: a VS16 emoji is as wide as the cells it's drawn in" {
     // Heavy black heart is text-width; VS16 makes it wide only with mode
-    // 2027, but it's an emoji glyph either way.
-    try expectClusterLikeReference("\u{2764}\u{FE0F}", "\u{1F44D}", .{ 2, 1 });
+    // 2027. Without it the emoji is drawn in its one cell, and at the
+    // emoji's advance a gap would follow it.
+    try expectCluster("\u{2764}\u{FE0F}", .{
+        .{ .cells = 2, .width = .{ .cells = 2 } },
+        .{ .cells = 1, .width = .{ .cells = 1 } },
+    });
 }
 
 test "proportional: a flag is one glyph however many cells hold it" {
     // Two regional indicators: one wide cell with mode 2027, two without.
-    try expectClusterLikeReference("\u{1F1FA}\u{1F1F8}", "\u{1F44D}", .{ 2, 4 });
+    try expectCluster("\u{1F1FA}\u{1F1F8}", .{
+        .{ .cells = 2, .width = .{ .cells = 2 } },
+        .{ .cells = 4, .width = .{ .cells = 2 } },
+    });
 }
 
 test "proportional: combining marks add no width to their letter" {
     // n with two diaeresis marks (no precomposed form) takes one cell
     // either way and is as wide as a plain n.
-    try expectClusterLikeReference("n\u{0308}\u{0308}", "n", .{ 1, 1 });
+    try expectCluster("n\u{0308}\u{0308}", .{
+        .{ .cells = 1, .width = .{ .like = "n" } },
+        .{ .cells = 1, .width = .{ .like = "n" } },
+    });
 }
 
-test "proportional: one-cell emoji in a run of symbols keep one cell each" {
-    // Without mode 2027, VS16 doesn't widen a text-width symbol, so each
-    // play button is one cell holding U+25B6 U+FE0F. Emoji are drawn to
-    // fit their cells, so at their natural advance a run of them would
-    // spread apart; the run is a graphic run by its first codepoint,
-    // selector or not, and keeps one cell per emoji.
+test "proportional: an emoji before a space is as wide as the two cells it's drawn in" {
+    // Without mode 2027 a VS16 heart gets one cell, but a symbol followed
+    // by a space is drawn across that space's cell too (`constraintWidth`).
+    // Measured as one cell, it would overlap the text after the space.
     const testing = std.testing;
     const alloc = testing.allocator;
     var m = try MeasureTest.init(alloc);
@@ -4168,13 +4213,14 @@ test "proportional: one-cell emoji in a run of symbols keep one cell each" {
     t.modes.set(.grapheme_cluster, false);
     var s = t.vtStream();
     defer s.deinit();
-    s.nextSlice("\u{25B6}\u{FE0F}\u{25B6}\u{FE0F}\u{25B6}\u{FE0F}x");
-    try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
+    s.nextSlice("\u{2764}\u{FE0F} x");
+    try testing.expectEqual(@as(usize, 3), t.screens.active.cursor.x);
 
     var state: terminal.RenderState = .empty;
     defer state.deinit(alloc);
     try state.update(alloc, &t);
     var out: [8]proportional.Cell = undefined;
     try m.measure(&state, 0, &out);
-    for (out[0..3]) |cell| try testing.expectEqual(m.cellWidth(), cell.advance);
+    try testing.expectEqual(2 * m.cellWidth(), out[0].advance);
+    try testing.expectEqual(proportional.Kind.space, out[1].kind);
 }

@@ -166,6 +166,14 @@ test when removed):
   cell (`widenGraphicRuns`, applied by the renderer while measuring); at a
   `|`'s natural width a full meter covered half its track and shifted
   everything after it.
+- *Emoji take the cells they're drawn in.* Color glyphs are scaled to fit
+  their cells (two for a wide cell, one for a text-width symbol with VS16
+  when mode 2027 is off, two for a symbol before a space), so they're
+  measured as those cells, not at their advance: a one-cell heart left a
+  gap after it and wide emoji ran into the next glyph. A grapheme cluster
+  is one glyph on its first cell and 0 on the rest, however many cells the
+  terminal gave it (a ZWJ sequence without 2027 spans several wide cells
+  and closes up).
 - *Jumps anchor on the alternate screen.* There, words the cursor jumped to
   keep their grid column even when aligned in a table (htop jumps to each
   meter's value); on the normal screen skipped cells are mostly tabs, and

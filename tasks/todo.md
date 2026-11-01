@@ -77,25 +77,28 @@ Neue` and `font-proportional-layout = true`.
 - [x] Tests for a ZWJ family, VS16 heart, flag, and n + two combining marks,
       each with 2027 on and off: the whole cluster's width on its first cell
       and 0 on the rest, x monotonic, and a column padded after it from the
-      terminal's cursor lines up where it would after one emoji/letter.
-      Mutation-checked: summing advances -> assigning (combining), spacer
-      tail as empty (ZWJ, VS16, flag), runs broken at wide cells (ZWJ, flag),
-      legacy dropping ZWJ (ZWJ), no alignment (all), blank cells passing the
-      next word (all, via monotonic)
+      terminal's cursor lines up one cell after the widest entry. Cells are
+      sized by "0" as in the app. Mutation-checked: summing advances ->
+      assigning (combining), spacer tail as empty (ZWJ, VS16, flag), runs
+      broken at wide cells (ZWJ, flag), legacy dropping ZWJ (ZWJ), no
+      alignment (all), blank cells passing the next word (all)
 - [x] Live, `grapheme-width-method = legacy` (Helvetica Neue 22pt): the
       family split over three wide cells is shaped into one glyph and the
       text after it closes up (the stock grid leaves 4 blank cells); a flag
       likewise (2 blank cells); the padded table lines up
+- [x] Emoji take the cells they're drawn in: `SharedGrid.renderGlyph` scales
+      color glyphs to fit `constraintWidth` cells, so `measureRow` measures
+      them as that many cells, not at their advance (~1.33em). Fixed, seen
+      live: a one-cell legacy ❤️ had a gap after it (`❤ ❤ ❤`), and wide
+      emoji with 2027 on overlapped the next glyph (`|👍|`). A symbol before
+      a space is drawn across two cells and measured so (`❤️ heart`).
+      Mutation-checked: fix reverted (ZWJ, VS16, flag, before-space), grid
+      width instead of constraint width (before-space). Equivalent mutant:
+      adding the box per emoji glyph instead of setting it, since Apple
+      Color Emoji shapes each cluster into one glyph
 - [x] `widenGraphicRuns` comparing first codepoints only: no fix. Only
       narrow cells can form a run (spacer tails split wide ones), and marks
-      or selectors never change a cell's grid width. Legacy `▶️▶️▶️` gets one
-      cell per emoji, the size emoji are drawn at; a test pins it
-      (mutation: clusters excluded from runs)
-- [ ] Found live: a one-cell emoji (legacy VS16 on a text-width base, ❤️) is
-      measured at the emoji's natural advance (~1.33em) but drawn fit to its
-      one cell, so a gap follows it (`❤ ❤ ❤`). `▶️` only avoids it by being
-      in `widenGraphicRuns`' graphic range
-- [ ] Found live, minor: wide emoji are centered on their two grid cells,
-      a little wider than their natural advance, so they touch the next
-      glyph (`|👍|`, 2027 on)
+      or selectors never change a cell's grid width. Emoji no longer depend
+      on it (legacy `▶️▶️▶️` and `❤️❤️❤️` both get one cell each)
+
 ## Milestone 4 — decoration widths, IME rect, polish
