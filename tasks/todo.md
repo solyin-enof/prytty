@@ -19,7 +19,8 @@ Design: `docs/plans/2026-10-12-proportional-layout-design.md`
 - [x] Alternate-screen gate (`state.screen == .primary`); checked live with `less`
 - [x] Screenshots: ls -ln, git status (en + fr), df, ps, prose — flag on vs off
 - [ ] Not yet checked live: a real shell with OSC 133 prompts, resize,
-      scrollback scrolling, wide/CJK and emoji on the primary screen
+      scrollback scrolling, wide/CJK on the primary screen (emoji: see
+      "Grapheme clusters")
 
 Run the demo: `macos/build/Debug/Ghostty.app/Contents/MacOS/ghostty
 --config-default-files=false --config-file=<conf>` with `font-family = Helvetica
@@ -68,4 +69,33 @@ Neue` and `font-proportional-layout = true`.
 - [x] Live check of click/drag selection: confirmed working by the user
       (background click injection couldn't drive it)
 - [ ] Reverse direction (grid -> pixels): IME rect, QuickLook origin (milestone 4)
+
+## Grapheme clusters (mode 2027 on and off)
+- [x] `measureRow` is a file-level function in `generic.zig` so tests drive
+      it with real shaping (Helvetica + Apple Color Emoji, Terminal ->
+      RenderState -> shaper -> `proportional.layout`)
+- [x] Tests for a ZWJ family, VS16 heart, flag, and n + two combining marks,
+      each with 2027 on and off: the whole cluster's width on its first cell
+      and 0 on the rest, x monotonic, and a column padded after it from the
+      terminal's cursor lines up where it would after one emoji/letter.
+      Mutation-checked: summing advances -> assigning (combining), spacer
+      tail as empty (ZWJ, VS16, flag), runs broken at wide cells (ZWJ, flag),
+      legacy dropping ZWJ (ZWJ), no alignment (all), blank cells passing the
+      next word (all, via monotonic)
+- [x] Live, `grapheme-width-method = legacy` (Helvetica Neue 22pt): the
+      family split over three wide cells is shaped into one glyph and the
+      text after it closes up (the stock grid leaves 4 blank cells); a flag
+      likewise (2 blank cells); the padded table lines up
+- [x] `widenGraphicRuns` comparing first codepoints only: no fix. Only
+      narrow cells can form a run (spacer tails split wide ones), and marks
+      or selectors never change a cell's grid width. Legacy `▶️▶️▶️` gets one
+      cell per emoji, the size emoji are drawn at; a test pins it
+      (mutation: clusters excluded from runs)
+- [ ] Found live: a one-cell emoji (legacy VS16 on a text-width base, ❤️) is
+      measured at the emoji's natural advance (~1.33em) but drawn fit to its
+      one cell, so a gap follows it (`❤ ❤ ❤`). `▶️` only avoids it by being
+      in `widenGraphicRuns`' graphic range
+- [ ] Found live, minor: wide emoji are centered on their two grid cells,
+      a little wider than their natural advance, so they touch the next
+      glyph (`|👍|`, 2027 on)
 ## Milestone 4 — decoration widths, IME rect, polish

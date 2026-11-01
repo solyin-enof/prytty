@@ -3038,7 +3038,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (vp_y >= state.rows) dirty.* = false;
 
                 const out = self.proportional_cells.items[y * cols ..][0..cols];
-                try self.measureRow(cells, out, cell_width);
+                try measureRow(
+                    self.alloc,
+                    &self.font_shaper,
+                    &self.font_shaper_cache,
+                    self.font_grid,
+                    &self.proportional_codepoints,
+                    cells.slice(),
+                    out,
+                    cell_width,
+                );
                 self.proportional_rows.appendAssumeCapacity(.{
                     .cells = out,
                     // Prompt and input rows never align with output.
@@ -3054,64 +3063,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 cell_width,
                 self.proportional_x.items,
             );
-        }
-
-        /// Fill `out` with each cell's kind and natural advance. Shapes
-        /// without cursor or selection breaks so widths don't change as
-        /// those move.
-        fn measureRow(
-            self: *Self,
-            cells: *std.MultiArrayList(terminal.RenderState.Cell),
-            out: []proportional.Cell,
-            cell_width: f32,
-        ) !void {
-            const slice = cells.slice();
-            for (slice.items(.raw)[0..out.len], out) |raw, *o| o.* = .{
-                .kind = switch (raw.wide) {
-                    .spacer_tail => .text,
-                    .spacer_head => .empty,
-                    .narrow, .wide => if (!raw.hasText())
-                        .empty
-                    else if (raw.codepoint() == ' ')
-                        .space
-                    else
-                        .text,
-                },
-            };
-
-            var run_iter = self.font_shaper.runIterator(.{
-                .grid = self.font_grid,
-                .cells = slice,
-            });
-            while (try run_iter.next(self.alloc)) |run| {
-                const shaped = self.font_shaper_cache.get(run) orelse shaped: {
-                    const new_cells = try self.font_shaper.shape(run);
-                    self.font_shaper_cache.put(self.alloc, run, new_cells) catch |err| {
-                        log.warn("error caching font shaping results err={}", .{err});
-                    };
-                    break :shaped new_cells;
-                };
-
-                for (shaped) |shaper_cell| {
-                    const x = run.offset + shaper_cell.x;
-                    if (x >= out.len) continue;
-
-                    // Sprite glyphs (box drawing and such) aren't shaped
-                    // and are drawn to fill their cell, so keep its width.
-                    out[x].advance += if (run.font_index.special() != null)
-                        cell_width
-                    else
-                        shaper_cell.x_advance;
-                }
-            }
-
-            // Bars and rules drawn with repeated symbols keep their cells.
-            try self.proportional_codepoints.resize(self.alloc, out.len);
-            for (
-                slice.items(.raw)[0..out.len],
-                self.proportional_codepoints.items,
-            ) |raw, *cp| cp.* = raw.codepoint();
-            proportional.widenGraphicRuns(self.proportional_codepoints.items, out, cell_width);
         }
 
         /// Pixel offset that moves cell (x, y) from its grid position to
@@ -3914,4 +3865,316 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+/// Fill `out` with each cell's kind and natural advance, for proportional
+/// layout (see `font-proportional-layout`). Shapes without cursor or
+/// selection breaks so widths don't change as those move. `codepoints` is
+/// scratch space.
+fn measureRow(
+    alloc: Allocator,
+    shaper: *font.Shaper,
+    shaper_cache: *font.ShaperCache,
+    grid: *font.SharedGrid,
+    codepoints: *std.ArrayList(u21),
+    cells: std.MultiArrayList(terminal.RenderState.Cell).Slice,
+    out: []proportional.Cell,
+    cell_width: f32,
+) !void {
+    for (cells.items(.raw)[0..out.len], out) |raw, *o| o.* = .{
+        .kind = switch (raw.wide) {
+            .spacer_tail => .text,
+            .spacer_head => .empty,
+            .narrow, .wide => if (!raw.hasText())
+                .empty
+            else if (raw.codepoint() == ' ')
+                .space
+            else
+                .text,
+        },
+    };
+
+    var run_iter = shaper.runIterator(.{
+        .grid = grid,
+        .cells = cells,
+    });
+    while (try run_iter.next(alloc)) |run| {
+        const shaped = shaper_cache.get(run) orelse shaped: {
+            const new_cells = try shaper.shape(run);
+            shaper_cache.put(alloc, run, new_cells) catch |err| {
+                log.warn("error caching font shaping results err={}", .{err});
+            };
+            break :shaped new_cells;
+        };
+
+        for (shaped) |shaper_cell| {
+            const x = run.offset + shaper_cell.x;
+            if (x >= out.len) continue;
+
+            // Sprite glyphs (box drawing and such) aren't shaped
+            // and are drawn to fill their cell, so keep its width.
+            out[x].advance += if (run.font_index.special() != null)
+                cell_width
+            else
+                shaper_cell.x_advance;
+        }
+    }
+
+    // Bars and rules drawn with repeated symbols keep their cells.
+    try codepoints.resize(alloc, out.len);
+    for (
+        cells.items(.raw)[0..out.len],
+        codepoints.items,
+    ) |raw, *cp| cp.* = raw.codepoint();
+    proportional.widenGraphicRuns(codepoints.items, out, cell_width);
+}
+
+/// Real fonts and shaping for `measureRow` tests: a proportional text font
+/// and a color emoji font, like `font-family = Helvetica` with the system's
+/// emoji fallback.
+const MeasureTest = struct {
+    alloc: Allocator,
+    lib: font.Library,
+    grid: *font.SharedGrid,
+    shaper: font.Shaper,
+    cache: font.ShaperCache,
+    codepoints: std.ArrayList(u21) = .empty,
+
+    fn init(alloc: Allocator) !MeasureTest {
+        if (comptime font.Discover == void) return error.SkipZigTest;
+
+        var lib = try font.Library.init(alloc);
+        errdefer lib.deinit();
+        var shaper = try font.Shaper.init(alloc, .{});
+        errdefer shaper.deinit();
+
+        // The grid owns the collection once it's created, so nothing
+        // after that may fail.
+        var c = font.Collection.init();
+        c.load_options = .{ .library = lib };
+        errdefer c.deinit(alloc);
+        const add_opts: font.Collection.AddOptions = .{
+            .style = .regular,
+            .fallback = false,
+            .size_adjustment = .none,
+        };
+
+        var disco = font.Discover.init(lib);
+        defer disco.deinit();
+        {
+            var it = try disco.discover(alloc, .{ .family = "Helvetica", .size = 12 });
+            defer it.deinit();
+            var face = (try it.next()) orelse return error.SkipZigTest;
+            defer face.deinit();
+            _ = try c.add(alloc, try face.load(lib, .{ .size = .{ .points = 12 } }), add_opts);
+        }
+        if (font.options.backend == .coretext) {
+            var it = try disco.discover(alloc, .{ .family = "Apple Color Emoji", .size = 12 });
+            defer it.deinit();
+            var face = (try it.next()) orelse return error.SkipZigTest;
+            errdefer face.deinit();
+            _ = try c.addDeferred(alloc, face, add_opts);
+        } else {
+            _ = try c.add(alloc, try .init(
+                lib,
+                font.embedded.emoji,
+                .{ .size = .{ .points = 12 } },
+            ), add_opts);
+        }
+
+        const grid = try alloc.create(font.SharedGrid);
+        errdefer alloc.destroy(grid);
+        grid.* = try .init(alloc, .{ .collection = c });
+
+        return .{
+            .alloc = alloc,
+            .lib = lib,
+            .grid = grid,
+            .shaper = shaper,
+            .cache = .init(),
+        };
+    }
+
+    fn deinit(self: *MeasureTest) void {
+        self.codepoints.deinit(self.alloc);
+        self.cache.deinit(self.alloc);
+        self.shaper.deinit();
+        self.grid.deinit(self.alloc);
+        self.alloc.destroy(self.grid);
+        self.lib.deinit();
+    }
+
+    fn cellWidth(self: *const MeasureTest) f32 {
+        return @floatFromInt(self.grid.metrics.cell_width);
+    }
+
+    /// Measure row `y` of `state` into `out` (one entry per column).
+    fn measure(self: *MeasureTest, state: *terminal.RenderState, y: usize, out: []proportional.Cell) !void {
+        try measureRow(
+            self.alloc,
+            &self.shaper,
+            &self.cache,
+            self.grid,
+            &self.codepoints,
+            state.row_data.get(y).cells.slice(),
+            out,
+            self.cellWidth(),
+        );
+    }
+};
+
+/// A three-row table whose first row starts with a grapheme cluster,
+/// written with mode 2027 (grapheme clustering) on or off, measured with
+/// real shaping and laid out. Like a program would, every row is padded
+/// out to `col2` from where the terminal's cursor ended up, so the padding
+/// counts the cluster with the terminal's width for it.
+const ClusterTable = struct {
+    const cols = 24;
+    const col2 = 16;
+    const rows = 3;
+    /// After the cluster, the widest first-column entry, so where the
+    /// second column goes depends on the cluster's width.
+    const after = "mmmmmm";
+
+    /// Cells the terminal gave the cluster.
+    width: usize,
+    cells: [rows][cols]proportional.Cell,
+    xs: [rows * (cols + 1)]f32,
+
+    fn init(m: *MeasureTest, cluster: []const u8, grapheme_cluster: bool) !ClusterTable {
+        const alloc = m.alloc;
+        var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = cols, .rows = rows + 1 });
+        defer t.deinit(alloc);
+        t.modes.set(.grapheme_cluster, grapheme_cluster);
+        var s = t.vtStream();
+        defer s.deinit();
+
+        var result: ClusterTable = undefined;
+        s.nextSlice(cluster);
+        result.width = t.screens.active.cursor.x;
+        for ([_][]const u8{ after, "mmmm", "ill" }, [_][]const u8{ "one", "two", "six" }) |first, second| {
+            s.nextSlice(first);
+            while (t.screens.active.cursor.x < col2) s.nextSlice(" ");
+            s.nextSlice(second);
+            s.nextSlice("\r\n");
+        }
+
+        var state: terminal.RenderState = .empty;
+        defer state.deinit(alloc);
+        try state.update(alloc, &t);
+        var layout_rows: [rows]proportional.Row = undefined;
+        for (&result.cells, &layout_rows, 0..) |*cells, *row, y| {
+            try m.measure(&state, y, cells);
+            row.* = .{ .cells = cells };
+        }
+        try proportional.layout(alloc, &layout_rows, m.cellWidth(), &result.xs);
+        return result;
+    }
+
+    fn x(self: *const ClusterTable, row: usize, col: usize) f32 {
+        return self.xs[row * (cols + 1) + col];
+    }
+};
+
+/// `cluster` takes `widths[0]` cells with mode 2027 on and `widths[1]` with
+/// it off, and is shaped into one glyph as wide as `reference`, a single
+/// codepoint drawn from the same font. Proportional layout must then treat
+/// it as that one glyph, whatever cells hold it: its whole width on its
+/// first cell and none on the rest, so the text after it closes up, and a
+/// column the program padded after it lines up where it would after
+/// `reference`.
+fn expectClusterLikeReference(
+    cluster: []const u8,
+    reference: []const u8,
+    widths: [2]usize,
+) !void {
+    const testing = std.testing;
+    var m = try MeasureTest.init(testing.allocator);
+    defer m.deinit();
+
+    for ([_]bool{ true, false }, widths) |grapheme_cluster, width| {
+        errdefer std.log.err("mode 2027 {s}", .{if (grapheme_cluster) "on" else "off"});
+        const got = try ClusterTable.init(&m, cluster, grapheme_cluster);
+        const want = try ClusterTable.init(&m, reference, grapheme_cluster);
+        try testing.expectEqual(width, got.width);
+
+        // Measured: the whole cluster's width on its first cell, 0 on the
+        // others, and the text after it unchanged.
+        const row = got.cells[0];
+        try testing.expect(row[0].advance > 0);
+        try testing.expectEqual(want.cells[0][0].advance, row[0].advance);
+        for (row[1..width]) |cell| {
+            try testing.expectEqual(proportional.Kind.text, cell.kind);
+            try testing.expectEqual(@as(f32, 0), cell.advance);
+        }
+        for (row[width..][0..ClusterTable.after.len], want.cells[0][want.width..][0..ClusterTable.after.len]) |a, b| {
+            try testing.expectEqual(b, a);
+        }
+
+        // Laid out: positions never go backwards, the cluster's cells after
+        // the first are empty, and the second column lines up.
+        for (0..ClusterTable.rows) |y| {
+            for (0..ClusterTable.cols) |col| try testing.expect(got.x(y, col) <= got.x(y, col + 1));
+        }
+        try testing.expectEqual(got.x(0, 0) + row[0].advance, got.x(0, 1));
+        for (1..width + 1) |col| try testing.expectEqual(got.x(0, 1), got.x(0, col));
+        for (1..ClusterTable.rows) |y| {
+            try testing.expectEqual(got.x(0, ClusterTable.col2), got.x(y, ClusterTable.col2));
+        }
+        try testing.expectEqual(want.x(0, ClusterTable.col2), got.x(0, ClusterTable.col2));
+    }
+}
+
+test "proportional: a ZWJ sequence is one glyph however many cells hold it" {
+    // Family: man, woman, girl. With mode 2027 it's one wide cell; without
+    // it each emoji takes two cells and the joiners ride along.
+    try expectClusterLikeReference(
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{1F44D}",
+        .{ 2, 6 },
+    );
+}
+
+test "proportional: an emoji presentation selector (VS16) is one glyph" {
+    // Heavy black heart is text-width; VS16 makes it wide only with mode
+    // 2027, but it's an emoji glyph either way.
+    try expectClusterLikeReference("\u{2764}\u{FE0F}", "\u{1F44D}", .{ 2, 1 });
+}
+
+test "proportional: a flag is one glyph however many cells hold it" {
+    // Two regional indicators: one wide cell with mode 2027, two without.
+    try expectClusterLikeReference("\u{1F1FA}\u{1F1F8}", "\u{1F44D}", .{ 2, 4 });
+}
+
+test "proportional: combining marks add no width to their letter" {
+    // n with two diaeresis marks (no precomposed form) takes one cell
+    // either way and is as wide as a plain n.
+    try expectClusterLikeReference("n\u{0308}\u{0308}", "n", .{ 1, 1 });
+}
+
+test "proportional: one-cell emoji in a run of symbols keep one cell each" {
+    // Without mode 2027, VS16 doesn't widen a text-width symbol, so each
+    // play button is one cell holding U+25B6 U+FE0F. Emoji are drawn to
+    // fit their cells, so at their natural advance a run of them would
+    // spread apart; the run is a graphic run by its first codepoint,
+    // selector or not, and keeps one cell per emoji.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var m = try MeasureTest.init(alloc);
+    defer m.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 8, .rows = 2 });
+    defer t.deinit(alloc);
+    t.modes.set(.grapheme_cluster, false);
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("\u{25B6}\u{FE0F}\u{25B6}\u{FE0F}\u{25B6}\u{FE0F}x");
+    try testing.expectEqual(@as(usize, 4), t.screens.active.cursor.x);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+    var out: [8]proportional.Cell = undefined;
+    try m.measure(&state, 0, &out);
+    for (out[0..3]) |cell| try testing.expectEqual(m.cellWidth(), cell.advance);
 }
