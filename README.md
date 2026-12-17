@@ -1,4 +1,6 @@
-# Ghostty, with proportional fonts
+# Prytty — a terminal with proportional fonts
+
+Download the [macOS Apple Silicon preview](https://github.com/solyin-enof/prytty/releases/tag/v0.1.0-preview.1). It requires macOS 13 or later and is ad-hoc signed, not notarized. See the release notes for details.
 
 This is a fork of [Ghostty](https://github.com/ghostty-org/ghostty) that
 draws terminal text in proportional (variable-width) fonts while keeping
